@@ -1,22 +1,18 @@
-// Naming for the automatic snapshot Reset takes before clearing a project.
-// The timestamp leads so History sorts and reads chronologically; the splice
-// name is appended when there is one, to make an entry recognisable.
+// Naming for a project the user has not named yet: the date and time it was
+// started, written the way it reads on a work order — "11-30-26 10:40 PM".
 
 function pad(n: number): string {
   return String(n).padStart(2, "0");
 }
 
 export function formatSaveStamp(date: Date = new Date()): string {
+  const hours24 = date.getHours();
+  const hours12 = hours24 % 12 === 0 ? 12 : hours24 % 12;
+  const meridiem = hours24 < 12 ? "AM" : "PM";
   return (
-    `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
-    ` ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+    `${pad(date.getMonth() + 1)}-${pad(date.getDate())}-${pad(date.getFullYear() % 100)}` +
+    ` ${hours12}:${pad(date.getMinutes())} ${meridiem}`
   );
-}
-
-export function autoSaveName(spliceName?: string | null, date: Date = new Date()): string {
-  const stamp = formatSaveStamp(date);
-  const label = spliceName?.trim();
-  return label ? `${stamp} — ${label}` : stamp;
 }
 
 // ---------------------------------------------------------------------------
