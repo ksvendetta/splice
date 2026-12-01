@@ -34,7 +34,7 @@ import { QrShareButton } from "@/components/QrShareButton";
 import { SpliceSortHeader, type SpliceSortMode } from "@/components/SpliceSortHeader";
 import { RingMarks } from "@/components/MicroFiberBadge";
 import { MICRO_TUBE_SIZE, getMicroRingCount, getMicroStrandColor, getMicroTubeColor, getMicroTubeNumber } from "@/lib/microFiber";
-import { Plus, Cable as CableIcon, Workflow, Save, RotateCcw, Edit2, Check, X, Trash2, Layers, Home as HomeIcon, Phone, Sparkles, HelpCircle, Play } from "lucide-react";
+import { Plus, Cable as CableIcon, Workflow, Save, Download, FolderOpen, RotateCcw, Edit2, Check, X, Trash2, Layers, Home as HomeIcon, Phone, Sparkles, HelpCircle, Play } from "lucide-react";
 import { HelpTip } from "@/components/HelpTip";
 import { TutorialCursor } from "@/components/TutorialCursor";
 import { runTutorial, type CursorPos } from "@/lib/tutorialRunner";
@@ -50,7 +50,7 @@ import {
 import { useToast } from "@/hooks/use-toast";
 import { queryClient, apiRequest } from "@/lib/queryClient";
 import { sourceCableName, isSubSpliceSource } from "@/lib/cableNaming";
-import { autoSaveName } from "@/lib/saveNaming";
+import { newProjectName, readProjectName, writeProjectName, projectNameFromFile } from "@/lib/saveNaming";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Input } from "@/components/ui/input";
 import {
@@ -97,6 +97,13 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
   const [resetDialogOpen, setResetDialogOpen] = useState(false);
   const [saveDialogOpen, setSaveDialogOpen] = useState(false);
   const [saveFileName, setSaveFileName] = useState("");
+  // The project that is currently open. Every change auto-saves over the
+  // stored project of this name; a new project gets a date/time stamp until
+  // the user renames it.
+  const [projectName, setProjectName] = useState<string>(() => readProjectName(mode));
+  const [editingProjectName, setEditingProjectName] = useState(false);
+  const [tempProjectName, setTempProjectName] = useState("");
+  const autoSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [useRibbonView, setUseRibbonView] = useState(true);
   // Which column each splice table is ordered by, keyed by table
   const [spliceSortModes, setSpliceSortModes] = useState<Record<string, SpliceSortMode>>({});
@@ -169,6 +176,68 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
   const { data: allCircuits = [], isLoading: circuitsLoading } = useQuery<Circuit[]>({
     queryKey: [circuitsEndpoint],
   });
+
+  // Follow the mode switch: each mode remembers its own open project.
+  useEffect(() => {
+    setProjectName(readProjectName(mode));
+  }, [mode]);
+
+  const openProject = (name: string) => {
+    writeProjectName(mode, name);
+    setProjectName(name);
+  };
+
+  const cancelPendingAutoSave = () => {
+    if (autoSaveTimer.current) {
+      clearTimeout(autoSaveTimer.current);
+      autoSaveTimer.current = null;
+    }
+  };
+
+  // Auto-save. Shortly after the last edit the project is written over the
+  // stored project of the same name. An empty project is never written, so a
+  // Reset leaves the project it cleared untouched in History.
+  useEffect(() => {
+    if (cablesLoading || circuitsLoading) return;
+    if (cables.length === 0 && allCircuits.length === 0) return;
+
+    const name = projectName || newProjectName();
+    if (!projectName) {
+      writeProjectName(mode, name);
+      setProjectName(name);
+    }
+
+    cancelPendingAutoSave();
+    autoSaveTimer.current = setTimeout(async () => {
+      autoSaveTimer.current = null;
+      try {
+        await apiRequest("POST", `/api/${apiMode}/saves`, { name, overwrite: true });
+        // Saves are staleTime: Infinity, so History needs a refetch to notice.
+        await queryClient.refetchQueries({ queryKey: [`/api/${apiMode}/saves`] });
+      } catch (err) {
+        console.error("Auto-save failed:", err);
+      }
+    }, 800);
+
+    return cancelPendingAutoSave;
+  }, [cables, allCircuits, mainSpliceName, projectName, cablesLoading, circuitsLoading, apiMode, mode]);
+
+  // Renaming the open project renames the project stored under the old name,
+  // so the header and History never disagree.
+  const commitProjectName = async () => {
+    const next = tempProjectName.trim();
+    setEditingProjectName(false);
+    if (!next || next === projectName) return;
+
+    const previous = projectName;
+    openProject(next);
+    try {
+      await apiRequest("PATCH", `/api/${apiMode}/saves/rename`, { from: previous, to: next });
+      await queryClient.refetchQueries({ queryKey: [`/api/${apiMode}/saves`] });
+    } catch (err) {
+      console.error("Could not rename the stored project:", err);
+    }
+  };
 
   const handleCableSelect = (cableId: string) => {
     setSelectedCableId(cableId);
@@ -354,25 +423,16 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
 
   const resetMutation = useMutation({
     mutationFn: async () => {
-      // Snapshot the project into History before clearing, so a Reset is
-      // always recoverable. Never block the reset if the save fails.
-      if (cables.length > 0 || allCircuits.length > 0) {
-        try {
-          await apiRequest("POST", `/api/${apiMode}/saves`, {
-            name: autoSaveName(mainSpliceName),
-          });
-        } catch (err) {
-          console.error("Could not save project before reset:", err);
-        }
-      }
+      // Reset never saves. The project being cleared has already been
+      // auto-saved under its own name, and a pending auto-save must not land
+      // after the wipe and overwrite it with an empty project.
+      cancelPendingAutoSave();
       return await apiRequest("DELETE", `/api/${apiMode}/reset`, undefined);
     },
     onSuccess: async () => {
       // Force refetch to clear the UI
       await queryClient.refetchQueries({ queryKey: [cablesEndpoint] });
       await queryClient.refetchQueries({ queryKey: [circuitsEndpoint] });
-      // Queries are staleTime: Infinity, so History would not show the save we
-      // just took until a reload without this.
       await queryClient.refetchQueries({ queryKey: [`/api/${apiMode}/saves`] });
       setSelectedCableId(null);
       setContextCableId(null);
@@ -380,6 +440,9 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
       // Clear splice name so fresh-start dialog appears again
       localStorage.removeItem(`spliceName-${mode}`);
       setMainSpliceName("");
+      // Start fresh: the next change creates a new date/time-named project.
+      writeProjectName(mode, "");
+      setProjectName("");
       toast({ title: "All data has been reset" });
     },
     onError: () => {
@@ -419,13 +482,15 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
   };
 
   const handleSaveClick = () => {
-    setSaveFileName(""); // Clear previous filename
+    setSaveFileName(projectName); // Default to the open project's name
     setSaveDialogOpen(true);
   };
 
   const handleSaveConfirm = async () => {
     const projectData = {
       mode: mode, // Store the current mode
+      projectName,
+      spliceName: mainSpliceName,
       cables,
       circuits: allCircuits,
     };
@@ -438,9 +503,9 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
     link.href = url;
     
     // Use user-provided filename or default
-    const filename = saveFileName.trim() 
+    const filename = saveFileName.trim()
       ? `${saveFileName.trim()}.json`
-      : `fiber-splice-project-${new Date().toISOString().replace(/[:.]/g, '-')}.json`;
+      : `${projectName || `fiber-splice-project-${new Date().toISOString().replace(/[:.]/g, '-')}`}.json`;
     
     link.download = filename;
     document.body.appendChild(link);
@@ -491,9 +556,23 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
         await targetDb.cables.bulkAdd(projectData.cables);
         await targetDb.circuits.bulkAdd(projectData.circuits);
 
+        // The opened file becomes the open project, so auto-save writes back
+        // under its name instead of starting a new one.
+        const loadedName = (typeof projectData.projectName === "string" && projectData.projectName.trim())
+          || projectNameFromFile(file.name);
+        writeProjectName(savedMode, loadedName);
+        if (savedMode === mode) setProjectName(loadedName);
+
+        // Older files carry no splice name; those simply keep the current one.
+        if (typeof projectData.spliceName === "string" && projectData.spliceName.trim()) {
+          localStorage.setItem(`spliceName-${savedMode}`, projectData.spliceName);
+          if (savedMode === mode) setMainSpliceName(projectData.spliceName);
+        }
+
         // Invalidate mode-specific queries to refresh the UI
         queryClient.invalidateQueries({ queryKey: [`/api/${savedMode}/cables`] });
         queryClient.invalidateQueries({ queryKey: [`/api/${savedMode}/circuits`] });
+        queryClient.invalidateQueries({ queryKey: [`/api/${savedMode}/saves`] });
 
         toast({
           title: "Project loaded successfully",
@@ -614,8 +693,44 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
       <header className="border-b">
         <div className="mx-auto px-4 py-4">
           <div className="flex items-center justify-between">
-            <div className="flex items-center gap-3">
-              <h1 className="text-xl font-semibold">Fiber Splice Manager</h1>
+            <div className="flex min-w-0 items-center gap-2">
+              <h1 className="shrink-0 text-xl font-semibold">Fiber Splice Manager</h1>
+              {editingProjectName ? (
+                <div className="flex items-center gap-1">
+                  <span className="text-xl font-semibold text-muted-foreground">-</span>
+                  <Input
+                    value={tempProjectName}
+                    onChange={(e) => setTempProjectName(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") commitProjectName();
+                      if (e.key === "Escape") setEditingProjectName(false);
+                    }}
+                    className="h-7 w-56 text-base font-semibold"
+                    data-testid="input-project-name"
+                    autoFocus
+                  />
+                  <Button size="sm" variant="ghost" className="h-7 w-7 p-0" onClick={commitProjectName} data-testid="button-project-name-save">
+                    <Check className="h-3 w-3" />
+                  </Button>
+                  <Button size="sm" variant="ghost" className="h-7 w-7 p-0" onClick={() => setEditingProjectName(false)}>
+                    <X className="h-3 w-3" />
+                  </Button>
+                </div>
+              ) : projectName ? (
+                <HelpTip text="The project that is open. Every change auto-saves to it. Click to rename it — the stored project is renamed too." enabled={helpMode} side="bottom">
+                  <button
+                    className="group flex min-w-0 items-center gap-1.5 text-xl font-semibold text-muted-foreground transition-colors hover:text-primary"
+                    onClick={() => {
+                      setTempProjectName(projectName);
+                      setEditingProjectName(true);
+                    }}
+                    data-testid="button-project-name"
+                  >
+                    <span className="truncate">{`- ${projectName}`}</span>
+                    <Edit2 className="h-3 w-3 shrink-0 opacity-0 transition-opacity group-hover:opacity-60" />
+                  </button>
+                </HelpTip>
+              ) : null}
             </div>
             <HelpTip text="Switch between fiber optic and copper cable splicing modes." enabled={helpMode} side="bottom">
               <div className="flex items-center gap-3">
@@ -673,15 +788,26 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
                   <span className={`pointer-events-none block h-5 w-5 rounded-full bg-background shadow-lg ring-0 transition-transform ${helpMode ? "translate-x-9" : "translate-x-0.5"}`} />
                 </button>
               </HelpTip>
-              <HelpTip text="Save your current splice project to a JSON file for later use." enabled={helpMode} side="bottom">
+              <HelpTip text="Open a project file from disk. It becomes the open project and keeps auto-saving." enabled={helpMode} side="bottom">
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={handleLoad}
+                  data-testid="button-open"
+                >
+                  <FolderOpen className="h-4 w-4 mr-2" />
+                  Open
+                </Button>
+              </HelpTip>
+              <HelpTip text="Export the open project to a JSON file on disk. Your work is already saved automatically." enabled={helpMode} side="bottom">
                 <Button
                   variant="default"
                   size="sm"
                   onClick={handleSaveClick}
                   data-testid="button-save"
                 >
-                  <Save className="h-4 w-4 mr-2" />
-                  Save
+                  <Download className="h-4 w-4 mr-2" />
+                  Export
                 </Button>
               </HelpTip>
               <UndoButton
@@ -696,9 +822,10 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
                 mode={mode}
                 helpMode={helpMode}
                 onBrowse={handleLoad}
-                onRestore={() => {
+                onRestore={(save) => {
                   setMainSpliceName(localStorage.getItem(`spliceName-${mode}`) ?? "Main");
                   setSelectedCableId(null);
+                  openProject(save.name);
                 }}
               />
               <HelpTip text="Clear all cables and circuits to start fresh." enabled={helpMode} side="bottom">
@@ -2528,7 +2655,7 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
           <AlertDialogHeader>
             <AlertDialogTitle>Reset All Data</AlertDialogTitle>
             <AlertDialogDescription>
-              The current project is saved to History first, so you can restore it later from there or with Undo.
+              The project you are clearing stays in History under its own name, so you can open it again from there or with Undo.
               This will then clear all cables and circuits. Are you sure you want to continue?
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -2592,15 +2719,15 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
       <Dialog open={saveDialogOpen} onOpenChange={setSaveDialogOpen}>
         <DialogContent data-testid="dialog-save-filename">
           <DialogHeader>
-            <DialogTitle>Save Project</DialogTitle>
+            <DialogTitle>Export Project</DialogTitle>
             <DialogDescription>
-              Download your project as a JSON file to save your cables and circuits
+              Download the project as a JSON file. Your work is already saved automatically — this is for backups and sharing.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 py-4">
             <div className="space-y-2">
               <label htmlFor="filename" className="text-sm font-medium">
-                Project Name (optional)
+                File name (optional)
               </label>
               <Input
                 id="filename"
@@ -2616,7 +2743,7 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
                 autoFocus
               />
               <p className="text-xs text-muted-foreground">
-                Leave empty to use automatic timestamp
+                Leave empty to use the project name
               </p>
             </div>
           </div>
@@ -2635,8 +2762,8 @@ export default function Home({ mode, setMode }: { mode: "fiber" | "copper"; setM
               onClick={handleSaveConfirm}
               data-testid="button-save-confirm"
             >
-              <Save className="h-4 w-4 mr-2" />
-              Save
+              <Download className="h-4 w-4 mr-2" />
+              Export
             </Button>
           </div>
         </DialogContent>

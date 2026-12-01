@@ -6,6 +6,24 @@ import { nanoid } from 'nanoid';
 // the window of old projects a user can go back to.
 export const MAX_SAVES = 20;
 
+// The project as it is stored in a save record. Reset clears the splice name
+// too, so it travels with the data or a restore would come back unnamed.
+async function serialiseProject(mode: 'fiber' | 'copper'): Promise<string> {
+  const db = getDb(mode);
+  const [cables, circuits] = await Promise.all([db.cables.toArray(), db.circuits.toArray()]);
+  const spliceName = localStorage.getItem(`spliceName-${mode}`);
+  return JSON.stringify({ mode, cables, circuits, spliceName });
+}
+
+// Keep only the newest MAX_SAVES; the oldest fall off the end.
+async function pruneSaves(mode: 'fiber' | 'copper'): Promise<void> {
+  const db = getDb(mode);
+  const allSaves = await db.saves.orderBy('createdAt').reverse().toArray();
+  if (allSaves.length > MAX_SAVES) {
+    await Promise.all(allSaves.slice(MAX_SAVES).map(s => db.saves.delete(s.id)));
+  }
+}
+
 // Storage service using IndexedDB (Dexie)
 export const storage = {
   // Cable operations
@@ -99,29 +117,53 @@ export const storage = {
 
   async createSave(name: string, mode: 'fiber' | 'copper' = 'fiber'): Promise<Save> {
     const db = getDb(mode);
-    const cables = await db.cables.toArray();
-    const circuits = await db.circuits.toArray();
-    // Reset clears the splice name too, so keep it with the save or a restore
-    // would come back unnamed.
-    const spliceName = localStorage.getItem(`spliceName-${mode}`);
 
     const newSave: Save = {
       id: nanoid(),
       name,
       createdAt: new Date().toISOString(),
-      data: JSON.stringify({ mode, cables, circuits, spliceName })
+      data: await serialiseProject(mode)
     };
 
     await db.saves.add(newSave);
-
-    // Keep only the newest MAX_SAVES; the oldest fall off the end.
-    const allSaves = await db.saves.orderBy('createdAt').reverse().toArray();
-    if (allSaves.length > MAX_SAVES) {
-      const oldSaves = allSaves.slice(MAX_SAVES);
-      await Promise.all(oldSaves.map(s => db.saves.delete(s.id)));
-    }
+    await pruneSaves(mode);
 
     return newSave;
+  },
+
+  // Auto-save: write the current project over the stored project of the same
+  // name, or create it the first time. One record per project name is what
+  // makes History a list of projects rather than a pile of snapshots.
+  async upsertSave(name: string, mode: 'fiber' | 'copper' = 'fiber'): Promise<Save> {
+    const db = getDb(mode);
+    const data = await serialiseProject(mode);
+    const createdAt = new Date().toISOString();
+    const existing = await db.saves.filter(s => s.name === name).first();
+
+    if (existing) {
+      await db.saves.update(existing.id, { data, createdAt });
+      return { ...existing, data, createdAt };
+    }
+
+    const newSave: Save = { id: nanoid(), name, createdAt, data };
+    await db.saves.add(newSave);
+    await pruneSaves(mode);
+    return newSave;
+  },
+
+  // Renaming the open project renames the project stored under the old name,
+  // so the two never drift apart. Any other record already holding the new
+  // name is replaced, matching the overwrite-by-name rule of auto-save.
+  async renameSave(from: string, to: string, mode: 'fiber' | 'copper' = 'fiber'): Promise<void> {
+    const db = getDb(mode);
+    const target = to.trim();
+    if (!target || target === from) return;
+
+    const clashes = await db.saves.filter(s => s.name === target).toArray();
+    await Promise.all(clashes.map(s => db.saves.delete(s.id)));
+
+    const existing = await db.saves.filter(s => s.name === from).toArray();
+    await Promise.all(existing.map(s => db.saves.update(s.id, { name: target })));
   },
 
   async deleteSave(id: string, mode: 'fiber' | 'copper' = 'fiber'): Promise<void> {

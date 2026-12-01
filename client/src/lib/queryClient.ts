@@ -256,13 +256,21 @@ export async function apiRequest(
           await storage.loadSave(id, mode);
           result = { success: true };
         } else {
-          // Create new save
-          const { name } = data as any;
-          result = await storage.createSave(name, mode);
+          const { name, overwrite } = data as any;
+          // Auto-save overwrites the stored project of the same name; an
+          // explicit save keeps adding a new record.
+          result = overwrite
+            ? await storage.upsertSave(name, mode)
+            : await storage.createSave(name, mode);
         }
       }
     } else if (method === 'PATCH' || method === 'PUT') {
-      if (resource === 'cables') {
+      if (resource === 'saves' && id === 'rename') {
+        // Renaming the open project renames its stored record with it
+        const { from, to } = data as any;
+        await storage.renameSave(from, to, mode);
+        result = { success: true };
+      } else if (resource === 'cables') {
         // Update cable
         await storage.updateCable(id, data as any, mode);
         result = { success: true };

@@ -21,8 +21,9 @@ import type { Save } from "@shared/schema";
 type HistoryButtonProps = {
   mode: "fiber" | "copper";
   helpMode?: boolean;
-  onRestore?: () => void;
-  /** Opens a project JSON file from disk (replaces the old Load button). */
+  onRestore?: (save: Save) => void;
+  /** Opens a project JSON file from disk — a backup route when a project
+   *  is not in this list. */
   onBrowse?: () => void;
 };
 
@@ -58,7 +59,7 @@ export function HistoryButton({ mode, helpMode = false, onRestore, onBrowse }: H
     try {
       await apiRequest("POST", `${savesEndpoint}/${save.id}/load`, undefined);
       await refreshModeQueries();
-      onRestore?.();
+      onRestore?.(save);
       setOpen(false);
       toast({ title: "Save restored", description: save.name });
     } catch (error) {
@@ -116,7 +117,7 @@ export function HistoryButton({ mode, helpMode = false, onRestore, onBrowse }: H
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <HelpTip
-        text="Browse saved projects. Each Reset stores the current project here, and you can also open a project file from disk."
+        text="Projects you have opened or created. Every change auto-saves to the open project, and you can also open a project file from disk."
         enabled={helpMode}
         side="bottom"
       >
@@ -137,13 +138,13 @@ export function HistoryButton({ mode, helpMode = false, onRestore, onBrowse }: H
         <DialogHeader>
           <DialogTitle>Saved Projects</DialogTitle>
           <DialogDescription>
-            Every Reset saves the current project here. The newest {MAX_SAVES} are kept; older ones drop off.
+            Projects you have opened or created here. Changes auto-save to the open project. The newest {MAX_SAVES} are kept; older ones drop off.
           </DialogDescription>
         </DialogHeader>
 
         {saves.length === 0 ? (
           <div className="py-8 text-center text-sm text-muted-foreground" data-testid="text-history-empty">
-            No saved projects yet. Reset stores one automatically, or open a project file below.
+            No projects yet. One is created as soon as you add a cable, or open a project file below.
           </div>
         ) : (
           <ScrollArea className="max-h-[420px] pr-3">
